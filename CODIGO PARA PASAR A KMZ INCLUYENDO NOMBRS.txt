@@ -1,0 +1,133 @@
+# coding: utf-8
+import arcpy
+import os
+import re
+
+print(arcpy.env.scratchFolder)
+
+# ------------------------------------------
+# Script ArcPy para ArcGIS Pro
+# Lee un archivo CSV con campos 'ID', 'Nombre', 'Latitud' y 'Longitud'
+# Las coordenadas pueden estar en grados decimales o en formato DMS (ej. 8°36’39”).
+# Exporta cada punto como KMZ individual (usando 'Nombre' como nombre visible)
+# y lo guarda en una GDB con nombres únicos.
+# ------------------------------------------
+
+# CONFIGURA ESTAS RUTAS:
+csv_file = r"C:\Users\EQUIPO\Desktop\JAIR\LOSPALMITOS\PALMITOS\Coordenadas_.csv"  # Archivo CSV
+kmz_folder = r"C:\Users\EQUIPO\Desktop\JAIR\LOSPALMITOS\PALMITOS\KMZ"  # Carpeta para guardar KMZ
+output_gdb = r"C:\Users\EQUIPO\Desktop\JAIR\LOSPALMITOS\PALMITOS\KMZ\GDB"  # GDB existente
+
+# ------------------------------------------
+# Función para convertir coordenadas DMS → decimal
+# ------------------------------------------
+def dms_to_decimal(dms_str):
+    if dms_str is None:
+        return None
+
+    # Limpia espacios y reemplaza comillas variadas
+    s = str(dms_str).strip()
+    s = s.replace("’", "'").replace("‘", "'").replace("”", '"').replace("“", '"').replace("º", "°")
+    s = s.replace(" ", "")
+
+    # Si ya está en decimal, devuelve directamente
+    try:
+        return float(s)
+    except ValueError:
+        pass
+
+    # Buscar grados, minutos, segundos
+    match = re.match(r"(-?\d+)[°]?(\d+)?['′]?(?:(\d+(?:\.\d+)?)[\"″]?)?", s)
+    if not match:
+        raise ValueError(f"Formato de coordenada no reconocido: {dms_str}")
+
+    grados = float(match.group(1))
+    minutos = float(match.group(2)) if match.group(2) else 0.0
+    segundos = float(match.group(3)) if match.group(3) else 0.0
+
+    decimal = abs(grados) + minutos / 60 + segundos / 3600
+    if grados < 0:
+        decimal = -decimal
+
+    return decimal
+
+# ------------------------------------------
+# Verificar rutas
+# ------------------------------------------
+if not os.path.isfile(csv_file):
+    raise FileNotFoundError(f"No se encontró el archivo CSV: {csv_file}")
+
+if not os.path.isdir(kmz_folder):
+    os.makedirs(kmz_folder)
+
+if not arcpy.Exists(output_gdb):
+    arcpy.CreateFileGDB_management(os.path.dirname(output_gdb), os.path.basename(output_gdb))
+
+# ------------------------------------------
+# Procesar registros
+# ------------------------------------------
+fields = ["ID", "Nombre", "Latitud", "Longitud"]
+nombre_usados = {}
+
+tabla_csv = arcpy.management.MakeTableView(csv_file, "tabla_csv_view")
+
+with arcpy.da.SearchCursor(tabla_csv, fields) as cursor:
+    total = int(arcpy.management.GetCount(tabla_csv)[0])
+    contador = 0
+
+    for point_id, nombre, lat_raw, lon_raw in cursor:
+        contador += 1
+
+        # Convertir coordenadas (acepta DMS o decimal)
+        lat = dms_to_decimal(lat_raw)
+        lon = dms_to_decimal(lon_raw)
+
+        # Asignar signo negativo a longitud si no lo tiene (Colombia = oeste)
+        if lon > 0:
+            lon = -lon
+
+        # Crear nombre base
+        base_name = str(nombre).strip().replace(" ", "_")
+        base_name = "".join(c for c in base_name if c.isalnum() or c in "_-")
+
+        # Evitar duplicados
+        if base_name not in nombre_usados:
+            nombre_usados[base_name] = 1
+            final_name = base_name
+        else:
+            nombre_usados[base_name] += 1
+            final_name = f"{base_name}_{nombre_usados[base_name]}"
+
+        safe_name = f"ID_{point_id}_{final_name}"
+        safe_name = "".join(c for c in safe_name if c.isalnum() or c == "_")
+
+        # Crear feature class temporal
+        tmp_fc = arcpy.CreateFeatureclass_management(
+            "in_memory", safe_name, "POINT", spatial_reference=arcpy.SpatialReference(4326)
+        )
+
+        # Añadir campos
+        arcpy.AddField_management(tmp_fc, "ID", "TEXT")
+        arcpy.AddField_management(tmp_fc, "Name", "TEXT")
+
+        # Insertar punto
+        with arcpy.da.InsertCursor(tmp_fc, ["SHAPE@XY", "ID", "Name"]) as ic:
+            ic.insertRow([(float(lon), float(lat)), str(point_id), final_name])
+
+        # Crear capa y exportar a KMZ
+        layer_name = f"{final_name}_lyr"
+        arcpy.MakeFeatureLayer_management(tmp_fc, layer_name)
+        kmz_path = os.path.join(kmz_folder, f"{final_name}.kmz")
+        arcpy.conversion.LayerToKML(layer_name, kmz_path, layer_output_scale="0", is_composite="NO_COMPOSITE")
+
+        # Guardar en GDB
+        out_fc = os.path.join(output_gdb, safe_name)
+        arcpy.CopyFeatures_management(tmp_fc, out_fc)
+
+        # Limpiar memoria
+        arcpy.Delete_management(layer_name)
+        arcpy.Delete_management(tmp_fc)
+
+        print(f"✅ {contador}/{total}: {final_name}.kmz creado ({lat:.5f}, {lon:.5f})")
+
+print("🎉 ¡Proceso completado! Cada KMZ y feature class tienen nombres únicos y coordenadas convertidas correctamente.")
